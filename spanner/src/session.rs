@@ -18,7 +18,9 @@ use tracing::{Instrument, Span};
 use google_cloud_gax::grpc::metadata::MetadataMap;
 use google_cloud_gax::grpc::{Code, Status};
 use google_cloud_gax::retry::TryAs;
-use google_cloud_googleapis::spanner::v1::{BatchCreateSessionsRequest, DeleteSessionRequest, Session};
+use google_cloud_googleapis::spanner::v1::{
+    BatchCreateSessionsRequest, CreateSessionRequest, DeleteSessionRequest, Session,
+};
 
 use crate::apiv1::conn_pool::ConnectionManager;
 use crate::apiv1::spanner_client::{ping_query_request, Client};
@@ -73,6 +75,7 @@ impl SessionHandle {
         };
         match self.spanner_client.delete_session(request, true, None).await {
             Ok(_) => self.deleted = true,
+            // Multiplexed sessions cannot be deleted and will fail here.
             Err(e) => tracing::warn!("failed to delete session {}, {:?}", session_name, e),
         };
     }
@@ -265,6 +268,7 @@ impl SessionPool {
             config.min_opened,
             config.database_role.clone(),
             disable_route_to_leader,
+            config.multiplexed,
             metrics.clone(),
         )
         .await?;
@@ -292,6 +296,7 @@ impl SessionPool {
         min_opened: usize,
         database_role: Option<String>,
         disable_route_to_leader: bool,
+        multiplexed: bool,
         metrics: Arc<MetricsRecorder>,
     ) -> Result<VecDeque<SessionHandle>, Status> {
         let channel_num = conn_pool.num();
@@ -321,6 +326,7 @@ impl SessionPool {
                         creation_count,
                         database_role.as_deref(),
                         disable_route_to_leader,
+                        multiplexed,
                     )
                     .await
                 }
@@ -463,6 +469,7 @@ impl SessionPool {
         // Weak ref to break the cycle: Sessions -> SessionHandle -> client -> MetricsRecorder -> gauge callback -> Sessions.
         let inner = Arc::downgrade(&self.inner);
         let max_allowed = self.config.max_opened;
+        let has_multiplexed = self.config.multiplexed;
         Arc::new(move || {
             let Some(inner) = inner.upgrade() else {
                 return SessionPoolSnapshot {
@@ -481,7 +488,7 @@ impl SessionPool {
                 idle_sessions: sessions.available_sessions.len(),
                 max_allowed_sessions: max_allowed,
                 max_in_use_last_window: sessions.max_inuse_window,
-                has_multiplexed_session: false,
+                has_multiplexed_session: has_multiplexed,
             }
         })
     }
@@ -536,6 +543,18 @@ pub struct SessionConfig {
     /// incStep is the number of sessions to create in one batch when at least
     /// one more session is needed.
     inc_step: usize,
+
+    /// multiplexed creates multiplexed sessions instead of regular ones.
+    ///
+    /// A multiplexed session is a single shared session that cannot be deleted and does
+    /// not idle out, so most of the pool's sizing, eviction and health-check logic stops
+    /// being meaningful — but it is left in place and simply becomes redundant.
+    ///
+    /// Required by Spanner Omni, which rejects regular sessions with
+    /// `InvalidArgument: Please use multiplexed sessions.` Real Cloud Spanner and the
+    /// Cloud Spanner emulator both still accept regular sessions, so this defaults to
+    /// `false` and the existing behaviour is unchanged unless it is opted into.
+    pub multiplexed: bool,
 }
 
 impl Default for SessionConfig {
@@ -550,6 +569,7 @@ impl Default for SessionConfig {
             session_get_timeout: Duration::from_secs(1),
             refresh_interval: Duration::from_secs(5 * 60),
             database_role: None,
+            multiplexed: false,
         }
     }
 }
@@ -611,7 +631,7 @@ impl SessionManager {
         .await?;
 
         let cancel = CancellationToken::new();
-        let task_session_cleaner = Self::spawn_health_check_task(config, session_pool.clone(), cancel.clone());
+        let task_session_cleaner = Self::spawn_health_check_task(config.clone(), session_pool.clone(), cancel.clone());
         let task_session_creator = Self::spawn_session_creation_task(
             session_pool.clone(),
             database,
@@ -659,6 +679,7 @@ impl SessionManager {
         database_role: Option<String>,
         disable_route_to_leader: bool,
     ) -> JoinHandle<()> {
+        let multiplexed = session_pool.config.multiplexed;
         tokio::spawn(async move {
             let mut tasks = JoinSet::default();
             loop {
@@ -676,7 +697,7 @@ impl SessionManager {
                                 .with_metadata(client_metadata(&database));
                             let database = database.clone();
                             let database_role = database_role.clone();
-                            tasks.spawn(async move { (session_count, batch_create_sessions(client, &database, session_count, database_role.as_deref(), disable_route_to_leader).await) });
+                            tasks.spawn(async move { (session_count, batch_create_sessions(client, &database, session_count, database_role.as_deref(), disable_route_to_leader, multiplexed).await) });
                         },
                         // channel closed
                         None => break
@@ -777,6 +798,7 @@ async fn batch_create_sessions(
     mut remaining_create_count: usize,
     database_role: Option<&str>,
     disable_route_to_leader: bool,
+    multiplexed: bool,
 ) -> Result<Vec<SessionHandle>, Status> {
     let mut created = Vec::with_capacity(remaining_create_count);
     while remaining_create_count > 0 {
@@ -786,6 +808,7 @@ async fn batch_create_sessions(
             remaining_create_count,
             database_role,
             disable_route_to_leader,
+            multiplexed,
         )
         .await?;
         // Spanner could return less sessions than requested.
@@ -803,29 +826,52 @@ async fn batch_create_session(
     session_count: usize,
     database_role: Option<&str>,
     disable_route_to_leader: bool,
+    multiplexed: bool,
 ) -> Result<Vec<SessionHandle>, Status> {
-    let session_template = database_role.map(|role| Session {
-        creator_role: role.to_string(),
-        ..Default::default()
-    });
-    let request = BatchCreateSessionsRequest {
-        database: database.to_string(),
-        session_template,
-        session_count: session_count as i32,
-    };
+    if multiplexed {
+        // Multiplexed sessions must be created one at a time using create_session.
+        tracing::debug!("spawn multiplexed session creation request : session_count = {}", session_count);
+        let mut sessions = Vec::with_capacity(session_count);
+        for _ in 0..session_count {
+            let request = CreateSessionRequest {
+                database: database.to_string(),
+                session: Some(Session {
+                    multiplexed: true,
+                    creator_role: database_role.unwrap_or_default().to_string(),
+                    ..Default::default()
+                }),
+            };
+            let response = spanner_client
+                .create_session(request, disable_route_to_leader, None)
+                .await?
+                .into_inner();
+            sessions.push(SessionHandle::new(response, spanner_client.clone(), Instant::now()));
+        }
+        Ok(sessions)
+    } else {
+        // Regular sessions use batch creation.
+        let request = BatchCreateSessionsRequest {
+            database: database.to_string(),
+            session_template: database_role.map(|role| Session {
+                creator_role: role.to_string(),
+                ..Default::default()
+            }),
+            session_count: session_count as i32,
+        };
 
-    tracing::debug!("spawn session creation request : session_count = {}", session_count);
-    let response = spanner_client
-        .batch_create_sessions(request, disable_route_to_leader, None)
-        .await?
-        .into_inner();
+        tracing::debug!("spawn session creation request : session_count = {}", session_count);
+        let response = spanner_client
+            .batch_create_sessions(request, disable_route_to_leader, None)
+            .await?
+            .into_inner();
 
-    let now = Instant::now();
-    Ok(response
-        .session
-        .into_iter()
-        .map(|s| SessionHandle::new(s, spanner_client.clone(), now))
-        .collect::<Vec<SessionHandle>>())
+        let now = Instant::now();
+        Ok(response
+            .session
+            .into_iter()
+            .map(|s| SessionHandle::new(s, spanner_client.clone(), now))
+            .collect::<Vec<SessionHandle>>())
+    }
 }
 
 pub(crate) fn client_metadata(database: &str) -> MetadataMap {
@@ -1477,7 +1523,7 @@ mod tests {
             .with_metrics(Arc::new(MetricsRecorder::default()))
             .with_metadata(client_metadata(DATABASE));
         let session_count = 125;
-        let result = batch_create_sessions(client.clone(), DATABASE, session_count, None, false).await;
+        let result = batch_create_sessions(client.clone(), DATABASE, session_count, None, false, false).await;
         match result {
             Ok(created) => {
                 assert_eq!(session_count, created.len());
