@@ -640,7 +640,6 @@ impl SessionManager {
             cancel.clone(),
             session_pool.config.database_role.clone(),
             disable_route_to_leader,
-            config.multiplexed,
         );
 
         let sm = SessionManager {
@@ -679,8 +678,8 @@ impl SessionManager {
         cancel: CancellationToken,
         database_role: Option<String>,
         disable_route_to_leader: bool,
-        multiplexed: bool,
     ) -> JoinHandle<()> {
+        let multiplexed = session_pool.config.multiplexed;
         tokio::spawn(async move {
             let mut tasks = JoinSet::default();
             loop {
@@ -829,8 +828,6 @@ async fn batch_create_session(
     disable_route_to_leader: bool,
     multiplexed: bool,
 ) -> Result<Vec<SessionHandle>, Status> {
-    let now = Instant::now();
-
     if multiplexed {
         // Multiplexed sessions must be created one at a time using create_session.
         tracing::debug!("spawn multiplexed session creation request : session_count = {}", session_count);
@@ -848,7 +845,7 @@ async fn batch_create_session(
                 .create_session(request, disable_route_to_leader, None)
                 .await?
                 .into_inner();
-            sessions.push(SessionHandle::new(response, spanner_client.clone(), now));
+            sessions.push(SessionHandle::new(response, spanner_client.clone(), Instant::now()));
         }
         Ok(sessions)
     } else {
@@ -868,6 +865,7 @@ async fn batch_create_session(
             .await?
             .into_inner();
 
+        let now = Instant::now();
         Ok(response
             .session
             .into_iter()
